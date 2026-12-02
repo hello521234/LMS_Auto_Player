@@ -1,0 +1,21 @@
+# Browser session / login cookies (contains personal session data)
+browser_profile/
+
+# Debug DOM dumps (may contain live LMS URLs / course info)
+debug_dom.json
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Environment / IDE / OS files
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
