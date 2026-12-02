@@ -7,7 +7,8 @@ import ctypes
 import sys
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
@@ -171,17 +172,69 @@ def _print_scan_summary(items: list[LectureItem]) -> tuple[list[LectureItem], li
     return unwatched, watched, non_video
 
 
+def is_http_url(url: str) -> bool:
+    """Return True if url is a non-empty http(s) URL with a network location."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return False
+    parsed = urlparse(cleaned)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def resolve_return_url(current_url: str, saved_list_url: str) -> Optional[str]:
+    """
+    Determine the safest http(s) module-list URL to return to.
+
+    Prefers the saved list URL when valid; otherwise extracts Canvas's
+    `return_url` query parameter from `current_url`.
+    """
+    if is_http_url(saved_list_url):
+        return saved_list_url.strip()
+
+    if is_http_url(current_url):
+        query = parse_qs(urlparse(current_url).query)
+        values = query.get("return_url")
+        if values and values[0].strip():
+            candidate = urljoin(current_url, values[0].strip())
+            if is_http_url(candidate):
+                return candidate
+
+    return None
+
+
+def _pick_active_list_page(context: BrowserContext, current: Page) -> Page:
+    """Return the active LMS tab if the initial welcome tab is still on about:blank."""
+    if current.is_closed() or not is_http_url(current.url):
+        http_pages = [p for p in context.pages if not p.is_closed() and is_http_url(p.url)]
+        if http_pages:
+            return http_pages[-1]
+    if not current.is_closed():
+        return current
+    return context.pages[-1]
+
+
 def _return_to_list(list_page: Page, list_url: str) -> None:
     """Navigate back to the saved weekly module list and reload it."""
     if list_page.is_closed():
         raise RuntimeError("목록 페이지 창이 닫혔습니다.")
+
+    target_url = resolve_return_url(list_page.url, list_url)
+    if target_url is None:
+        print("[목록 복귀 경고] 저장된 목록 URL이 유효하지 않아 뒤로가기를 시도합니다.")
+        try:
+            list_page.go_back(wait_until="domcontentloaded", timeout=20000)
+        except Exception:
+            pass
+        time.sleep(1.5)
+        return
+
     try:
-        if list_page.url.rstrip("/") == list_url.rstrip("/"):
+        if list_page.url.rstrip("/") == target_url.rstrip("/"):
             list_page.reload(wait_until="domcontentloaded", timeout=20000)
         else:
-            list_page.goto(list_url, wait_until="domcontentloaded", timeout=20000)
+            list_page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
     except Exception:
-        list_page.goto(list_url, wait_until="domcontentloaded", timeout=20000)
+        list_page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
     time.sleep(1.5)
 
 
@@ -203,10 +256,13 @@ def run() -> int:
             print("\n브라우저에서 학교 LMS 로그인 후, 주차별 강의 목록 화면으로 이동해 주세요.")
             input("주차별 강의 목록이 보이면 여기에서 Enter를 누르세요...")
 
-            list_url = list_page.url
-            print(f"[목록 URL 저장] {list_url}")
-
+            list_page = _pick_active_list_page(context, list_page)
             frame, items = scan_module_items(list_page, timeout_ms=15000)
+            if is_http_url(list_page.url):
+                list_url = list_page.url
+                print(f"[목록 URL 저장] {list_url}")
+            else:
+                list_url = ""
             if config.inspect:
                 dump_path = dump_dom_diagnostics(list_page)
                 print(f"\n[진단 완료] DOM 구조가 저장되었습니다: {dump_path}")
@@ -279,6 +335,10 @@ def run() -> int:
                     print(f"\n[재생 결과] {result.reason}")
 
                     if video_page != list_page and not video_page.is_closed():
+                        if not is_http_url(list_url):
+                            fallback = resolve_return_url(video_page.url, list_url)
+                            if fallback:
+                                list_url = fallback
                         try:
                             video_page.close()
                         except Exception:
@@ -296,6 +356,9 @@ def run() -> int:
                             dump_path = dump_dom_diagnostics(list_page)
                             print(f"[오류] 목록 복귀 실패. 진단 파일 저장: {dump_path}")
                             break
+
+                    if is_http_url(list_page.url) and list_page.url != list_url:
+                        list_url = list_page.url
 
                     refreshed_match = next((i for i in items if i.key == target.key), None)
                     if refreshed_match is None or refreshed_match.status == "watched_video":
